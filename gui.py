@@ -26,7 +26,13 @@ tests: QT_QPA_PLATFORM=offscreen.
 Notes:
     * Full repaint per output chunk; pyte tracks dirty lines
       (screen.dirty) if this ever needs optimizing.
-    * Scrollback exists in the model (HistoryScreen) but has no UI yet.
+    * Scrollback (pyte HistoryScreen, 1000 lines) is navigable with the
+      mouse wheel / touchpad scroll (``wheelEvent``); paging up trims
+      leading blank rows (``trim_blank_history``) so the top of the
+      scrollback shows real content, the view snaps back to the live
+      screen on any new output, and the animations freeze while the
+      history view is active (they purge their own rows from the
+      scrollback once they stop -- see intro.ScreenAnimation).
     * The cursor is a steady block; blink is not rendered.
     * Bold follows the Konsole convention: intense palette variants
       (see palette.py), not a bold font weight.
@@ -63,6 +69,39 @@ ALT_SCREEN_MODE = 1049 << 5
 FONT_CANDIDATES = ("DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono",
                    "Hack", "Nimbus Mono PS", "monospace")
 FONT_SIZE = 11
+
+# Scrollback paging: pyte's prev_page()/next_page() move
+# ceil(lines * ratio) rows per call; retune the default 0.5 ratio (a
+# half-screen jump) to a few rows per wheel notch so mouse/touchpad
+# scrolling feels like a real terminal.
+WHEEL_LINES_PER_NOTCH = 3
+
+
+def is_blank_row(screen, row):
+    """True when every cell of a buffer/history row is visually empty.
+
+    A space carrying a non-default fg/bg still paints (a colored block),
+    so only plain default spaces (and wide-char stubs) count as blank.
+    """
+    return all(row[x].data in (" ", "")
+               and row[x].fg == "default" and row[x].bg == "default"
+               for x in range(screen.columns))
+
+
+def trim_blank_history(screen):
+    """Drop leading (oldest) blank rows from the scrollback.
+
+    When a stopped animation purges its own rows (intro.py), the screen
+    rows it never owned -- the reserved band below it, blank early in a
+    session -- scroll into the scrollback right behind them and surface
+    as a block of blank space above the first real line when scrolling
+    up. Those blanks are dead space: they are the oldest entries, so
+    they are trimmed before paging up can reveal them. Real content is
+    never touched (the trim stops at the first non-blank row).
+    """
+    top = screen.history.top
+    while top and is_blank_row(screen, top[0]):
+        top.popleft()
 
 
 def pick_font():
@@ -111,6 +150,19 @@ class TerminalWidget(QWidget):
         self._anim_timer.setInterval(int(1000 / intro.DEFAULT_FPS))
         self._anim_timer.timeout.connect(self._anim_tick)
         session.screen.erase_hook = self._on_screen_erase
+        self._retune_paging()
+        self._scroll_accum = 0.0   # fractional wheel rows, see wheelEvent
+
+    def _retune_paging(self):
+        """Make one prev_page()/next_page() call move WHEEL_LINES_PER_NOTCH.
+
+        pyte pages by ``ceil(lines * ratio)`` rows, so the ratio is kept
+        as a fraction of the current height: a wheel notch is the same
+        number of rows at any window size.
+        """
+        screen = self.session.screen
+        screen.history = screen.history._replace(
+            ratio=WHEEL_LINES_PER_NOTCH / screen.lines)
 
     # -- font helpers -------------------------------------------------------
 
@@ -156,6 +208,36 @@ class TerminalWidget(QWidget):
         else:
             super().keyPressEvent(event)
 
+    def wheelEvent(self, event):
+        """Scrollback: mouse wheel / touchpad scroll pages through history.
+
+        Wheel up (positive delta) shows older lines via pyte's
+        ``prev_page()``, wheel down returns toward the live screen with
+        ``next_page()``. Deltas accumulate fractionally -- a mouse sends
+        one 120-unit notch, a touchpad a stream of small increments --
+        so slow drags scroll smoothly instead of in jumps. Paging up
+        first trims leading blank rows from the scrollback
+        (``trim_blank_history``). The view snaps back to the live bottom
+        on any new shell output (pyte's ``before_event``), and the
+        animations freeze while the history view is active (see
+        ``_anim_tick``).
+        """
+        self._scroll_accum += (event.angleDelta().y() / 120.0
+                               * WHEEL_LINES_PER_NOTCH)
+        rows = int(self._scroll_accum)
+        if rows:
+            self._scroll_accum -= rows
+            screen = self.session.screen
+            if rows > 0:
+                trim_blank_history(screen)
+                for _ in range(rows):
+                    screen.prev_page()
+            else:
+                for _ in range(-rows):
+                    screen.next_page()
+            self.update()
+        event.accept()
+
     # -- animation -----------------------------------------------------------
 
     def start_intro(self):
@@ -174,6 +256,14 @@ class TerminalWidget(QWidget):
         anim = self._animation
         if anim is None or not self.isVisible():
             return  # hidden window: don't burn CPU on frames
+        history = self.session.screen.history
+        if history.position < history.size:
+            # The user is reading scrollback: freeze the animation --
+            # ticking would repaint frames over the history rows and
+            # the region-intact check would kill it for good. The view
+            # returns to the bottom via wheel-down or any new output
+            # (pyte's before_event), and the animation resumes.
+            return
         if not anim.tick():
             self._animation = None
             self._anim_timer.stop()
@@ -217,9 +307,16 @@ class TerminalWidget(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        screen = self.session.screen
+        # Leave any history view first: pyte's resize clips buffer rows
+        # from the top, which would mangle a scrollback view.
+        while (screen.history.position < screen.history.size
+               and screen.history.bottom):
+            screen.next_page()
         cols = max(1, self.width() // self._cell_w)
         rows = max(1, self.height() // self._cell_h)
         if self.session.resize(rows, cols):
+            self._retune_paging()
             self.update()
 
     def _sync_title(self):

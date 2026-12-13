@@ -330,8 +330,10 @@ for `SMOKE-ECHO-OK`. Apply this rule to any new test.
   term.py uses `history=1000`.
 - `HistoryScreen` pagination: `next_page()`/`prev_page()` exist and are
   history-aware (`before_event`/`after_event` keep the screen at the history
-  bottom for all other events), but **no keybinding is wired** — see
-  limitations.
+  bottom for all other events — which also makes any new output snap the
+  view back to the live screen). The GUI drives them from `wheelEvent` at
+  row granularity (`history.ratio` retuned to a few rows per notch); the TUI
+  has **no binding** — see limitations.
 - `ByteStream` is the bytes-input stream (`Stream` is text-only); its
   incremental UTF-8 decoder uses `"replace"` error handling.
 - `pyte.Stream.events` is the frozenset of handler names — this is the
@@ -374,9 +376,13 @@ Ordered roughly by expected impact for a "more advanced" emulator.
    (c) pyte's `DiffScreen` (needs composition with `HistoryScreen` for
    scrollback), (d) `curses` for double-buffered TUI output.
 2. **Scrollback navigation.** History is recorded (`HistoryScreen`, 1000
-   lines) but unreachable in both frontends: wire `next_page`/`prev_page`
-   to key combos (TUI: intercept in the select loop; GUI: trivial in
-   `keyPressEvent`), or add a scrollbar + mouse wheel in the GUI.
+   lines). The **GUI is wired**: `wheelEvent` pages through it at row
+   granularity (mouse wheel and touchpad), new output snaps back to the
+   live bottom via pyte's `before_event`, animations freeze while the
+   history view is active, and a stopped animation purges its rows from
+   the scrollback so scrolling up never reveals frozen frames. The **TUI**
+   still can't page through history: wire `next_page`/`prev_page` to key
+   combos (intercept in the `term.py` select loop).
 3. **No mouse support.** pyte parses mouse-tracking mode sets (`?1000h` etc.)
    but neither frontend captures host mouse events (needs
    `ESC [ ? 1000/1006 h` sent to the *child*, X10/SGR mouse encoding, and
@@ -692,7 +698,8 @@ loop or running in slow motion.
 Unit tests pin `paint_frame` (character, hex color, row offset,
 `max_rows`), `Animation.start()` (cursor parked at the bottom), and all
 three stop conditions (scroll-out via synthetic linefeeds, overwrite via
-`ESC[2J`, resize) plus the too-small-screen refusal. The full behavior
+`ESC[2J`, resize) — including the scrollback purge on every stop path —
+plus the too-small-screen refusal. The full behavior
 was verified end-to-end offscreen: prompt at the bottom with no
 keypress, animation still running past the old 5 s cap, commands and
 readline editing working mid-animation, permanent stop after scrolling
@@ -729,6 +736,28 @@ only when the whole animation has scrolled out of the window, when its
 region is overwritten, or when the window is resized. An empty screen
 falls back to the engine's built-in `DEFAULT_TEXT` so the effect always
 happens.
+
+When an animation stops, its rows are **purged from the scrollback**
+(`ScreenAnimation._purge_history`): what scrolled off is a frozen copy
+of the last painted frame, so after the animation is gone, scrolling
+back up shows the terminal's real history instead of the disk. Only the
+animation's own rows are removed (the `_rows` entries appended right
+after the baseline recorded at `start()`); real content that scrolled
+off after them stays. Because paging through history would otherwise
+trip the region-intact check and kill the animation just from
+scrolling, the GUI also **freezes ticking while the history view is
+active** (`_anim_tick` checks `history.position`) — the animation
+resumes when the view returns to the bottom (wheel-down or any new
+output, which pyte's `before_event` snaps back for free).
+
+The purge leaves one artifact of its own: the screen rows the animation
+never owned (the intro's reserved band below it, blank early in a
+session) scroll into the scrollback right behind it and surface as a
+block of blank space above the first real line. The GUI's `wheelEvent`
+therefore trims **leading blank rows** from the scrollback before
+paging up (`gui.trim_blank_history`): they are the oldest entries, so
+trimming them before they can be revealed is lossless for real content
+(the trim stops at the first non-blank row; blanks *after* content stay).
 
 ### 8.2 Trigger: keystroke tracker + erase hook
 

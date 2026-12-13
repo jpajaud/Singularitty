@@ -18,6 +18,7 @@ from pyte.screens import Char
 
 import blackhole
 import collapse
+import gui
 import intro
 from attrs import color_index, parse_hex, resolve
 from core import TolerantScreen
@@ -35,6 +36,11 @@ def render(feed, cols=20, lines=4):
     for chunk in feed:
         stream.feed(chunk.encode("utf-8") if isinstance(chunk, str) else chunk)
     return frame_to_ansi(screen)
+
+
+def _row_text(screen, row):
+    """A buffer/history row as right-stripped plain text."""
+    return "".join(row[x].data for x in range(screen.columns)).rstrip()
 
 
 class AttrsTests(unittest.TestCase):
@@ -362,6 +368,111 @@ class IntroTests(unittest.TestCase):
         self.assertFalse(anim.active)
         self.assertFalse(anim.tick())
 
+    def test_scroll_out_purges_animation_rows_from_history(self):
+        # Once the animation has scrolled fully out of view and stopped
+        # for good, its rows must leave the scrollback too -- scrolling
+        # back up must not reveal frozen animation frames.
+        screen, anim, stream = self._started()   # _rows = 2
+        stream.feed(b"\n")                       # animation row 0 -> history
+        self.assertTrue(anim.tick())
+        stream.feed(b"\n")                       # animation row 1 -> history
+        self.assertEqual(len(screen.history.top), 2)
+        self.assertFalse(anim.tick())            # out of view -> stop
+        self.assertEqual(len(screen.history.top), 0)   # ...and purge
+
+    def test_purge_keeps_older_history(self):
+        # Only the animation's own rows are purged: scrollback that
+        # existed before it started stays reachable.
+        screen = TolerantScreen(20, 6, history=100)
+        stream = pyte.ByteStream(screen)
+        for i in range(1, 10):
+            stream.feed(f"old{i}\r\n".encode())
+        self.assertEqual(len(screen.history.top), 4)   # old1..old4
+        anim = intro.Animation(screen, max_rows=2)
+        self.assertTrue(anim.start())
+        stream.feed(b"\n\n")                     # both animation rows scroll out
+        self.assertFalse(anim.tick())
+        self.assertEqual(
+            [_row_text(screen, row) for row in screen.history.top],
+            ["old1", "old2", "old3", "old4"])
+
+
+class ScrollbackTests(unittest.TestCase):
+    """pyte HistoryScreen paging -- what gui.py's wheelEvent drives."""
+
+    def _scrolled(self, lines=12, cols=20, rows=6):
+        screen = TolerantScreen(cols, rows, history=100)
+        stream = pyte.ByteStream(screen)
+        for i in range(lines):
+            stream.feed(f"L{i:02d}\r\n".encode())
+        return screen, stream
+
+    def test_prev_page_shows_history_next_page_returns(self):
+        screen, _ = self._scrolled()
+        self.assertGreater(len(screen.history.top), 0)
+        screen.prev_page()
+        self.assertLess(screen.history.position, screen.history.size)
+        # Paging up pushes the live bottom rows aside ...
+        self.assertNotIn("L11", "".join(screen.display))
+        # ... and paging back down restores the live view.
+        while screen.history.position < screen.history.size:
+            screen.next_page()
+        self.assertIn("L11", "".join(screen.display))
+
+    def test_new_output_snaps_back_to_the_bottom(self):
+        # pyte's before_event returns the view to the live screen on any
+        # stream event -- in practice the shell's echo of the next
+        # keystroke is what makes scrolling up transient.
+        screen, stream = self._scrolled()
+        screen.prev_page()
+        self.assertLess(screen.history.position, screen.history.size)
+        stream.feed(b"x")
+        self.assertEqual(screen.history.position, screen.history.size)
+
+    def test_is_blank_row(self):
+        screen = TolerantScreen(10, 1, history=10)
+        blank = {x: Char(" ") for x in range(10)}
+        colored = dict(blank)
+        colored[3] = Char(" ", bg="red")     # paints a block: not blank
+        text = {x: Char("x") for x in range(10)}
+        self.assertTrue(gui.is_blank_row(screen, blank))
+        self.assertFalse(gui.is_blank_row(screen, colored))
+        self.assertFalse(gui.is_blank_row(screen, text))
+
+    def test_trim_drops_leading_blank_rows_only(self):
+        screen = TolerantScreen(10, 2, history=10)
+        blank = {x: Char(" ") for x in range(10)}
+        content = {x: Char("x") for x in range(10)}
+        colored = {x: Char(" ", bg="red") for x in range(10)}
+        screen.history.top.extend([blank, blank, content, colored, blank])
+        gui.trim_blank_history(screen)
+        # Stops at the first non-blank row; blanks after content stay.
+        self.assertEqual(len(screen.history.top), 3)
+        self.assertEqual(
+            "".join(screen.history.top[0][x].data for x in range(10)),
+            "xxxxxxxxxx")
+
+    def test_letterbox_blanks_land_at_top_of_scrollback(self):
+        # Model-level repro of the visible artifact: the rows an
+        # animation never owns (its reserved band, blank early in a
+        # session) scroll into the scrollback right after it. The
+        # purge removes the animation's rows, the blanks remain -- and
+        # trim_blank_history (driven by wheel-up) drops them before
+        # paging up can reveal them.
+        screen = TolerantScreen(20, 6, history=100)
+        anim = intro.Animation(screen, max_rows=2)
+        self.assertTrue(anim.start())
+        stream = pyte.ByteStream(screen)
+        stream.feed(b"\n\n")              # scroll the 2 intro rows off
+        self.assertFalse(anim.tick())     # stop for good + purge
+        self.assertEqual(len(screen.history.top), 0)
+        stream.feed(b"\n\n")              # the blank band follows
+        self.assertEqual(len(screen.history.top), 2)
+        self.assertTrue(all(gui.is_blank_row(screen, row)
+                            for row in screen.history.top))
+        gui.trim_blank_history(screen)
+        self.assertEqual(len(screen.history.top), 0)
+
 
 class EraseHookTests(unittest.TestCase):
     """core.TolerantScreen dispatches display erases to screen.erase_hook."""
@@ -526,6 +637,18 @@ class CollapseTests(unittest.TestCase):
             self.assertLess(n, 10, "animation never stopped")
         self.assertFalse(anim.active)
         self.assertEqual(n, 5)        # _rows = lines - 1
+
+    def test_scroll_out_purges_animation_rows_from_history(self):
+        # Same contract as the intro: once stopped for good, the rows it
+        # scrolled off are gone from the scrollback -- no frozen frames
+        # left to scroll up into.
+        screen, anim = self._started()
+        stream = pyte.ByteStream(screen)
+        stream.feed(b"\x1b[6;1H")     # cursor to the bottom row
+        while anim.tick():
+            stream.feed(b"\n")
+        self.assertFalse(anim.active)
+        self.assertEqual(len(screen.history.top), 0)
 
     def test_tick_stops_when_region_overwritten(self):
         screen, anim = self._started()

@@ -161,7 +161,6 @@ class CollapseAnimation(ScreenAnimation):
                  elevation=blackhole.DEFAULT_ELEVATION):
         super().__init__(screen, fps, elevation)
         self.lines = list(lines)   # captured snapshot, one string per row
-        self._baseline = None      # len(history.top) at the first tick
 
     # -- subclass hooks ------------------------------------------------------
 
@@ -192,16 +191,14 @@ class CollapseAnimation(ScreenAnimation):
     def _scroll_offset(self):
         """Rows scrolled off since the animation started, re-baselined.
 
-        The first tick runs after the clear transaction (including any
-        ESC[3J scrollback reset) has finished, so it is the true zero.
-        A reset underneath the animation (offset going negative)
-        re-baselines instead of stopping.
+        The clear transaction (including any ESC[3J scrollback reset)
+        can finish after ``start()`` recorded the baseline, so a reset
+        underneath the animation (offset going negative) re-baselines
+        against the reset scrollback instead of stopping.
         """
-        if self._baseline is None:
-            self._baseline = len(self.screen.history.top)
-        offset = len(self.screen.history.top) - self._baseline
+        offset = len(self.screen.history.top) - self._history_base
         if offset < 0:
-            self._baseline = 0
+            self._history_base = len(self.screen.history.top)
             offset = 0
         return offset
 

@@ -136,9 +136,10 @@ the `clear`-collapse orchestration glue.
 
 | Name | Kind | Purpose |
 |---|---|---|
-| `APP_NAME`, `ARM_TIMEOUT`, `REPOSITION_WINDOW`, `ALT_SCREEN_MODE`, `FONT_CANDIDATES`, `FONT_SIZE` | constants | Collapse arming windows; `1049 << 5` is pyte's shifted private-mode bit for the alternate screen (erases there never arm a collapse); font fallback list |
+| `APP_NAME`, `ARM_TIMEOUT`, `REPOSITION_WINDOW`, `ALT_SCREEN_MODE`, `FONT_CANDIDATES`, `FONT_SIZE`, `WHEEL_LINES_PER_NOTCH` | constants | Collapse arming windows; `1049 << 5` is pyte's shifted private-mode bit for the alternate screen (erases there never arm a collapse); font fallback list; scrollback rows per wheel notch |
 | `pick_font()` | function | First available monospace family |
-| `TerminalWidget` | class (QWidget) | The terminal window. Signals: `child_exited`. Methods: `_font_for(bold, italics)` (cached QFont variants), `_on_readable()` (socket-notifier: read → feed → repaint; EOF → `child_exited`), `keyPressEvent()` (encode key; feed `LineTracker`; on arm, snapshot screen via `capture_screen_text`; write to PTY), `start_intro()` (build `intro.Animation`, start timer), `_anim_tick()` (QTimer callback: tick current animation, stop when done or window hidden), `_on_screen_erase(screen, how)` (**the erase hook**: consumes a pending `clear` arm within `ARM_TIMEOUT`, skips the alternate screen, starts `CollapseAnimation`; re-parks cursor + `repaint_current()` for later erases in the same transaction within `REPOSITION_WINDOW`), `resizeEvent()` (px → cells → `session.resize`), `_sync_title()` (500 ms timer: window title from `screen.title`), `closeEvent()` (stop timers/notifier), `paintEvent()` / `_paint_row()` / `_paint_run()` / `_paint_cursor()` (QPainter: bg fill, styled runs, per-cell glyphs, underline/strikethrough, block cursor) |
+| `is_blank_row(screen, row)` / `trim_blank_history(screen)` | functions | Blank-row predicate (plain default spaces only — a colored space still paints) and the scrollback trim it drives: drops the oldest leading blank rows (the post-purge "letterbox" artifact) before wheel-up paging can reveal them |
+| `TerminalWidget` | class (QWidget) | The terminal window. Signals: `child_exited`. Methods: `_font_for(bold, italics)` (cached QFont variants), `_retune_paging()` (set pyte's page `ratio` so one `prev_page`/`next_page` call moves `WHEEL_LINES_PER_NOTCH` rows at any window size), `_on_readable()` (socket-notifier: read → feed → repaint; EOF → `child_exited`), `keyPressEvent()` (encode key; feed `LineTracker`; on arm, snapshot screen via `capture_screen_text`; write to PTY), `wheelEvent()` (accumulate fractional wheel deltas into rows; wheel-up trims leading blank rows via `trim_blank_history`, then pages with `prev_page`/`next_page`; repaint), `start_intro()` (build `intro.Animation`, start timer), `_anim_tick()` (QTimer callback: tick current animation, stop when done or window hidden; **freeze while the history view is active** so scrolling back can't kill or repaint over it), `_on_screen_erase(screen, how)` (**the erase hook**: consumes a pending `clear` arm within `ARM_TIMEOUT`, skips the alternate screen, starts `CollapseAnimation`; re-parks cursor + `repaint_current()` for later erases in the same transaction within `REPOSITION_WINDOW`), `resizeEvent()` (snap back to the live bottom, then px → cells → `session.resize` → `_retune_paging`), `_sync_title()` (500 ms timer: window title from `screen.title`), `closeEvent()` (stop timers/notifier), `paintEvent()` / `_paint_row()` / `_paint_run()` / `_paint_cursor()` (QPainter: bg fill, styled runs, per-cell glyphs, underline/strikethrough, block cursor) |
 | `main(argv)` | function | Hand-rolled arg parsing (`--colorscheme FILE`, `--no-intro`, positional shell), palette load, `Session` + widget wiring, optional intro, `app.exec()` |
 
 **Edit here for:** the window itself — painting, fonts, key-event plumbing,
@@ -200,9 +201,12 @@ no_stars`) — GUI code builds it via `intro.scene_args()`.
 ### intro.py — startup animation (GUI)
 
 Persistent black hole painted into the top rows of the pyte screen. Keeps
-animating while any of it is in view (tracked via `len(screen.history.top)`),
-stops for good when scrolled out, overwritten, or resized. Also hosts the
-shared paint helpers `collapse.py` builds on.
+animating while any of it is in view (tracked via the scrollback offset,
+`len(screen.history.top)` minus the baseline recorded at `start()`),
+stops for good when scrolled out, overwritten, or resized — purging its
+rows from the scrollback on the way out so scrolling back up never
+reveals frozen animation frames. Also hosts the shared paint helpers
+`collapse.py` builds on.
 
 | Name | Kind | Purpose |
 |---|---|---|
@@ -210,7 +214,7 @@ shared paint helpers `collapse.py` builds on.
 | `scene_args(...)` | function | SimpleNamespace mimicking blackhole's argparse defaults; callers override timeline knobs |
 | `hex_color(r, g, b)` | function | Cached `(r,g,b)` → `"rrggbb"` for pyte Char foregrounds |
 | `paint_frame(screen, chars, cols, offset, max_rows)` | function | Write sim frame rows into the top of the screen buffer (direct `Char` writes, no escape parsing); `offset` = rows scrolled off; `max_rows` spares bottom rows |
-| `ScreenAnimation` | class (base) | Shared lifecycle for screen-painted animations: owns buffer rows `0 .. _rows-1` (fixed at `start()`). `start()` → `_build_scene()`, paint frame 0, park cursor on the bottom row. `tick()` → bool; stops for good when resized / scrolled out (`_scroll_offset() >= _rows`) / region overwritten. `_render_and_paint(offset)` does the wall-clock bounded catch-up (≤ `MAX_CATCHUP_STEPS`); `_region_intact(offset)` compares owned rows against the last painted frame. Subclass hooks: `_build_scene()` (required), `_scroll_offset()` (default: `len(history.top)`) |
+| `ScreenAnimation` | class (base) | Shared lifecycle for screen-painted animations: owns buffer rows `0 .. _rows-1` (fixed at `start()`). `start()` → `_build_scene()`, record the scrollback baseline (`_history_base`), paint frame 0, park cursor on the bottom row. `tick()` → bool; stops for good when resized / scrolled out (`_scroll_offset() >= _rows`) / region overwritten, purging the animation's rows from `history.top` on every stop path (`_purge_history()`). `_render_and_paint(offset)` does the wall-clock bounded catch-up (≤ `MAX_CATCHUP_STEPS`); `_region_intact(offset)` compares owned rows against the last painted frame. Subclass hooks: `_build_scene()` (required), `_scroll_offset()` (default: rows scrolled off since the baseline) |
 | `Animation(ScreenAnimation)` | class | The intro: `_build_scene()` builds the ambient-disk scene at `_compute_height()` rows (fraction of screen, bounded by `MIN_ANIM_ROWS`/`MAX_ANIM_ROWS`/last row); `text=None` is the startup look |
 
 **Edit here for:** the startup animation's behavior/sizing, or the shared
@@ -229,7 +233,7 @@ prompt line).
 | `capture_screen_text(screen)` | function | Plain-text snapshot of every screen row (taken on Enter, before the shell's erase) |
 | `LineTracker` | class | Heuristic model of the line being typed; `feed(key, text, ctrl, alt, meta)` → True exactly when Enter completed `clear`. Anything unmodelled (history, completion, cursor motion) sets the line to "unknown" — deliberately conservative |
 | `_PersistInfall(blackhole.Infall)` | class | Freezes the presence grid once every particle is swallowed, so the disk keeps glowing until it scrolls away |
-| `CollapseAnimation(intro.ScreenAnimation)` | class | The collapse on the shared base lifecycle. `_build_scene()` refuses tiny screens, sets `_rows = lines - 1` (bottom row reserved for the fresh prompt), builds the scene and attaches a `_PersistInfall` with the snapshot lines mapped 1:1 onto rows (`_layout()`). `_scroll_offset()` re-baselines against `len(screen.history.top)` at the first tick (the clear transaction can reset scrollback underneath). `repaint_current()` re-paints the last frame after a *second* erase in the same clear transaction (ESC[2J then ESC[3J]) |
+| `CollapseAnimation(intro.ScreenAnimation)` | class | The collapse on the shared base lifecycle. `_build_scene()` refuses tiny screens, sets `_rows = lines - 1` (bottom row reserved for the fresh prompt), builds the scene and attaches a `_PersistInfall` with the snapshot lines mapped 1:1 onto rows (`_layout()`). `_scroll_offset()` re-baselines when the offset goes negative (the clear transaction can reset scrollback underneath the animation after `start()` recorded the baseline). `repaint_current()` re-paints the last frame after a *second* erase in the same clear transaction (ESC[2J then ESC[3J]) |
 
 **Edit here for:** the collapse trigger semantics (`LineTracker`), the
 collapse timeline, or how the captured text maps onto the animation.
@@ -238,9 +242,9 @@ collapse timeline, or how the captured text maps onto the animation.
 
 | File | What it covers | Run with |
 |---|---|---|
-| `test_units.py` | Pure logic, no PTY/display: attrs, `frame_to_ansi` SGR format, key encoding, palette + colorscheme parsing, `paint_frame`, intro Animation lifecycle, erase hook, LineTracker, CollapseAnimation lifecycle + `_PersistInfall` | `.venv/bin/python test_units.py` |
+| `test_units.py` | Pure logic, no PTY/display: attrs, `frame_to_ansi` SGR format, key encoding, palette + colorscheme parsing, `paint_frame`, intro Animation lifecycle + scrollback purge, scrollback paging (`prev_page`/`next_page`/snap-back) + blank-row trim, erase hook, LineTracker, CollapseAnimation lifecycle + `_PersistInfall` | `.venv/bin/python test_units.py` |
 | `smoke_test.py` | End-to-end TUI: runs `term.py` inside a test-owned PTY (`Emulator` class), drives a real shell — echo, UTF-8 in/out, SGR output, Ctrl+C, resize, `less`, `vim`, clean exit | `.venv/bin/python smoke_test.py` |
-| `gui_smoke_test.py` | GUI offscreen (`QT_QPA_PLATFORM=offscreen`): real Session + TerminalWidget through the Qt event loop — typed command, full `clear` collapse (arm → animate → prompt at bottom), resize, `child_exited` | `.venv/bin/python gui_smoke_test.py` |
+| `gui_smoke_test.py` | GUI offscreen (`QT_QPA_PLATFORM=offscreen`): real Session + TerminalWidget through the Qt event loop — typed command, wheel scrollback paging + snap-back + blank-row trim, full `clear` collapse (arm → animate → prompt at bottom), animation freeze while scrolled back + row purge after scroll-out, resize, `child_exited` | `.venv/bin/python gui_smoke_test.py` |
 
 ### Other files
 
@@ -259,6 +263,7 @@ collapse timeline, or how the captured text maps onto the animation.
 | Colors, palette file format | `palette.py` (GUI), `render_ansi.py` (TUI); shared spec parsing in `attrs.py` |
 | Attribute semantics (new Char flag, reverse-video rules) | `attrs.py`, then both renderers |
 | PTY / resize / scrollback / pyte workaround | `core.py` |
+| Scrollback wheel paging (rows per notch, freeze rules) | `gui.py` (`WHEEL_LINES_PER_NOTCH`, `wheelEvent`, `_retune_paging`); pyte paging itself in `HistoryScreen` |
 | Window painting, fonts, title, CLI flags | `gui.py` |
 | Startup animation sizing/lifecycle | `intro.py` (shared animation lifecycle: `ScreenAnimation` base, also in `intro.py`) |
 | `clear`-collapse trigger or timeline | `collapse.py` (trigger: `LineTracker` + `gui.py` arming constants `ARM_TIMEOUT`/`REPOSITION_WINDOW`) |
@@ -271,11 +276,14 @@ collapse timeline, or how the captured text maps onto the animation.
 - **Frontends own I/O, core owns state.** `Session` never reads stdin or
   paints; frontends never touch the PTY directly (always via `Session`).
 - **Animations write `Char`s into the screen buffer**, never escape sequences;
-  they stop for good (`active = False`) on resize/overwrite/scroll-out and
-  never resurrect. Both animations subclass `intro.ScreenAnimation`, which
-  owns the `start()`/`tick()` lifecycle, the bounded catch-up stepping, and
-  the region-intactness check; subclasses only build their scene and (for the
-  collapse) re-baseline the scroll offset.
+  they stop for good (`active = False`) on resize/overwrite/scroll-out,
+  never resurrect, and purge their own rows from the scrollback on the way
+  out (so scrolling back never reveals frozen frames). Both animations
+  subclass `intro.ScreenAnimation`, which owns the `start()`/`tick()`
+  lifecycle, the bounded catch-up stepping, the region-intactness check,
+  and the purge; subclasses only build their scene and (for the collapse)
+  re-baseline the scroll offset. The GUI freezes ticking while the user is
+  scrolled back through history (`_anim_tick`).
 - **`blackhole.py` is an engine**: numpy in, numpy out. It has no idea
   Singularitty exists except for the `get_lens` cache and the `Scene(lens=…)`
   parameter.

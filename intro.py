@@ -13,9 +13,11 @@ living part of the screen model:
   and the shell occupy disjoint rows and never fight over content.
 * As command output scrolls the screen up, the animation scrolls away
   with it: ``Animation.tick()`` re-paints the still-visible slice of the
-  disk (tracked via ``len(screen.history.top)``, which counts rows that
-  scrolled off the top) and returns ``False`` — permanently stopping the
-  animation — once the disk has fully scrolled out of view.
+  disk (tracked via the scrollback offset, ``len(screen.history.top)``
+  minus the baseline recorded at ``start()``) and returns ``False`` —
+  permanently stopping the animation — once the disk has fully scrolled
+  out of view. On the way out it purges its rows from the scrollback, so
+  scrolling back up never reveals frozen animation frames.
 * If anything else draws over the animation region (full-screen apps
   like vim/less, a screen clear, a window resize), the next tick detects
   that the region no longer holds the frame we painted and stops the
@@ -38,6 +40,7 @@ animation (collapse.py) builds on: the ``ScreenAnimation`` base class
 """
 
 import time
+from collections import deque
 from types import SimpleNamespace
 
 import blackhole
@@ -126,7 +129,12 @@ class ScreenAnimation:
       and sets ``active = False`` for good -- when the animation has
       scrolled fully out of view (``_scroll_offset() >= _rows``), when
       its region has been overwritten by other content, or when the
-      window was resized. It never resurrects itself.
+      window was resized. It never resurrects itself. When it stops, the
+      animation's rows are purged from the scrollback
+      (``_purge_history()``): what scrolled off is a frozen copy of the
+      last painted frame, dead art nobody asked to keep, so scrolling
+      back up after the animation is gone shows the terminal's real
+      history instead of the disk.
 
     Subclasses provide ``_build_scene()`` (set ``self._scene`` and
     ``self._rows``; return ``False`` to refuse) and may override
@@ -145,6 +153,8 @@ class ScreenAnimation:
         self._rows = 0            # buffer rows this animation owns (at start)
         self._geometry = None     # (lines, columns) the frame was painted for
         self._last = None         # last painted (chars, cols) for the check
+        self._history_base = None  # len(history.top) at start(): the rows
+        # appended after it are this animation's (see _purge_history)
 
     # -- subclass hooks ------------------------------------------------------
 
@@ -154,7 +164,7 @@ class ScreenAnimation:
 
     def _scroll_offset(self):
         """Image rows scrolled off the top since the frame was painted."""
-        return len(self.screen.history.top)
+        return len(self.screen.history.top) - (self._history_base or 0)
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -169,6 +179,9 @@ class ScreenAnimation:
         if not self._build_scene():
             return False
         self._start = time.perf_counter()
+        # Scrollback baseline: the animation's rows are the entries that
+        # get appended after this point as the screen scrolls (purge).
+        self._history_base = len(self.screen.history.top)
         self._render_and_paint(0)
         self.screen.cursor.x = 0
         self.screen.cursor.y = self.screen.lines - 1
@@ -187,22 +200,47 @@ class ScreenAnimation:
         if (self.screen.lines, self.screen.columns) != self._geometry:
             # Resized: the frame no longer fits the geometry it was
             # painted for. Stop rather than fight the new layout.
+            self._purge_history()
             self.active = False
             return False
         offset = self._scroll_offset()
         if offset >= self._rows:
             # Scrolled fully out of view: nothing left to animate.
+            self._purge_history()
             self.active = False
             return False
         if not self._region_intact(offset):
             # Something else drew over the animation rows (full-screen
             # app, screen clear, ...). Yield the window to the terminal.
+            self._purge_history()
             self.active = False
             return False
         self._render_and_paint(offset)
         return True
 
     # -- internals ---------------------------------------------------------
+
+    def _purge_history(self):
+        """Remove the animation's rows from the scrollback.
+
+        Rows that scrolled off during the animation's life are frozen
+        copies of frames it painted -- dead art nobody asked to keep --
+        so after the animation is gone, scrolling back up should show
+        the terminal's real history, not the disk. The animation owns
+        buffer rows ``0 .. _rows-1`` at start and rows leave the screen
+        top-first, so its rows are exactly the ``_rows`` entries (at
+        most) appended right after ``_history_base``; real content that
+        scrolled off after them stays. Called on every stop path.
+        """
+        top = self.screen.history.top
+        base = self._history_base or 0
+        count = min(len(top) - base, self._rows)
+        if count <= 0:
+            return
+        rows = list(top)            # deque has no slice deletion
+        del rows[base:base + count]
+        self.screen.history = self.screen.history._replace(
+            top=deque(rows, maxlen=top.maxlen))
 
     def _render_and_paint(self, offset):
         # Step the simulation up to the wall-clock frame it should be at
