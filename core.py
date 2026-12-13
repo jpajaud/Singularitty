@@ -6,7 +6,9 @@ render its screen; they own input acquisition (raw-mode stdin vs. Qt key
 events) and output painting.
 
 Also defines ``TolerantScreen``: the pyte screen subclass that survives
-pyte 0.8.2's dispatch quirks (see DESIGN_NOTES.md, P1/P2).
+pyte 0.8.2's dispatch quirks (see DESIGN_NOTES.md, P1/P2), and
+``reflow()``: the text re-wrapping pyte's resize does not do (the GUI
+frontend calls it before ``Session.resize`` when the width changes).
 """
 
 import fcntl
@@ -15,8 +17,12 @@ import os
 import pty
 import struct
 import termios
+import unicodedata
+from collections import deque
 
 import pyte
+from pyte.screens import StaticDefaultDict
+from wcwidth import wcwidth
 
 DEFAULT_COLS = 80
 DEFAULT_ROWS = 24
@@ -94,6 +100,204 @@ def _build_tolerant_screen():
 
 
 TolerantScreen = _build_tolerant_screen()
+
+
+# -- reflow ------------------------------------------------------------------
+#
+# pyte's Screen.resize only pads new columns and clips the overflow away
+# on a shrink: soft-wrapped lines stay wrapped at the old width forever,
+# and a narrowing window destroys content a re-wrap could have saved.
+# `reflow` rebuilds the whole row sequence (scrollback + buffer) at the
+# new width. pyte records no per-row soft-wrap flag (the `wrap` field on
+# its Savepoint is unrelated), so wrap points are inferred -- see
+# _row_is_wrapped and DESIGN_NOTES.md for the trade-offs.
+
+def _row_is_wrapped(cells):
+    """Heuristic soft-wrap detection for one row at the old width.
+
+    True when the row ends in visible content (or a wide-char stub,
+    which means a wide char filled the last two columns): the cursor
+    reached the right margin, so the row wrapped into the next one.
+    A row ending in plain spaces was not full and never wrapped.
+    """
+    if not cells:
+        return False
+    last = cells[-1]
+    if last.data == "":
+        return True
+    return last.data not in (" ", "")
+
+
+def _reflow_row(cells, new_cols, target=None):
+    """Re-wrap one logical line's cells into rows ``new_cols`` wide.
+
+    Wide chars are never split: one that does not fit moves to the next
+    row, and pyte's empty stub cell is regenerated after each wide char
+    that is not at a row end. Zero-width (combining) chars merge into
+    the preceding cell, as pyte's ``draw`` does -- a leading one with
+    nothing to merge into is dropped.
+
+    ``target`` is the index (counting visible chars only, stubs
+    excluded) of the character the cursor sits on; when given, the
+    return carries ``(row, x)`` for it. Returns ``(rows, hit)`` where
+    ``rows`` is a list of cell lists and ``hit`` is the cursor landing
+    spot or None (target past the end of the line).
+    """
+    rows = []
+    cur = []
+    width = 0        # cells used in `cur` (wide chars count 2)
+    cellno = 0       # raw cells placed in `cur`, stubs included
+    cidx = 0         # visible chars placed so far
+    hit = None
+    for ch in cells:
+        data = ch.data
+        if data == "":            # wide-char stub: regenerated on place
+            continue
+        w = wcwidth(data)
+        if w < 1:                 # zero-width: combine into the previous
+            if cur:
+                cur[-1] = cur[-1]._replace(
+                    data=unicodedata.normalize("NFC", cur[-1].data + data))
+            continue
+        if width + w > new_cols and cur:
+            rows.append(cur)
+            cur, width, cellno = [], 0, 0
+        x_here = cellno
+        cur.append(ch)
+        width += w
+        cellno += w
+        if w == 2 and width < new_cols:
+            cur.append(ch._replace(data=""))
+            cellno += 1
+        if target is not None and hit is None and cidx == target:
+            hit = (len(rows), x_here)
+        cidx += 1
+    if cur:
+        rows.append(cur)
+    return rows, hit
+
+
+def reflow(screen, old_cols, new_cols, new_lines):
+    """Re-wrap the screen and its scrollback from ``old_cols`` to ``new_cols``.
+
+    The sequence ``history.top`` + buffer rows is joined into logical
+    lines (consecutive rows whose last cell holds visible content were
+    soft-wrapped -- inferred, see ``_row_is_wrapped``), re-wrapped at
+    the new width, and redistributed tail-first: the last ``new_lines``
+    rows land in the buffer (fresh blanks pad the bottom when the
+    content shrank), everything older stays in ``history.top`` (dropping
+    off the front past its maxlen). ``history.bottom`` rows are re-wrapped
+    individually -- no join across the bottom/buffer boundary. The cursor
+    follows its content (a pending wrap at the old right margin parks at
+    the end of the re-wrapped line instead).
+
+    ``screen.lines``/``columns`` are left at the new geometry, so a
+    subsequent ``Session.resize`` only updates its bookkeeping and the
+    PTY. No-op when the width is unchanged.
+
+    Callers must gate the call: skip on the alternate screen (vim/less;
+    real terminals do not reflow it) and when DECAWM (autowrap) is off
+    (nothing could have soft-wrapped). The GUI frontend calls this from
+    its debounced resize commit; the TUI never does -- the host terminal
+    re-wraps for itself.
+    """
+    if old_cols <= 0 or new_cols <= 0 or new_lines <= 0 or old_cols == new_cols:
+        return
+    default = screen.default_char
+
+    def as_row(cells):
+        row = StaticDefaultDict(default)
+        for x, ch in enumerate(cells):
+            row[x] = ch
+        return row
+
+    top = list(screen.history.top)
+    rows = top + [screen.buffer[y] for y in range(screen.lines)]
+    n = len(rows)
+
+    # -- join soft-wrapped runs into logical lines ----------------------
+    # A segment is (cells, first_row, [(row, offset_within_cells), ...]).
+    segments = []
+    cells, start, offsets = [], 0, []
+    for i in range(n):
+        row = [rows[i][x] for x in range(old_cols)]
+        wraps = i < n - 1 and _row_is_wrapped(row)
+        if wraps:
+            # Drop the stub a wide char may have left at the previous
+            # row's end before joining this row's cells onto it.
+            while cells and cells[-1].data == "":
+                cells.pop()
+        offsets.append((i, len(cells)))
+        cells.extend(row)
+        if not wraps:
+            segments.append((cells, start, offsets))
+            cells, start, offsets = [], i + 1, []
+
+    # -- where does the cursor sit, in logical-line coordinates? ---------
+    gx, gy = screen.cursor.x, len(top) + screen.cursor.y
+    cursor_seg, target = None, None
+    for si, (seg_cells, seg_start, seg_offsets) in enumerate(segments):
+        if seg_start <= gy <= seg_offsets[-1][0]:
+            cursor_seg = si
+            target = next(off for r, off in seg_offsets if r == gy) + gx
+            break
+
+    # -- re-wrap at the new width ----------------------------------------
+    new_rows = []
+    hit = None
+    seg_span = None            # (first_row, row_count) of the cursor's segment
+    for si, (seg_cells, seg_start, seg_offsets) in enumerate(segments):
+        seg_rows, seg_hit = _reflow_row(
+            seg_cells, new_cols, target=target if si == cursor_seg else None)
+        base = len(new_rows)
+        new_rows.extend(seg_rows)
+        if si == cursor_seg:
+            seg_span = (base, len(seg_rows))
+        if seg_hit is not None and hit is None:
+            hit = (base + seg_hit[0], seg_hit[1])
+    if hit is None and seg_span is not None:
+        # Cursor past the last visible char of its line (pending wrap at
+        # the old right margin): park it at the end of that line's new
+        # last row.
+        first, count = seg_span
+        hit = (first + max(count - 1, 0), min(gx, new_cols - 1))
+
+    # Trailing visually-blank rows (the empty screen below the cursor,
+    # and the space rows a re-wrap leaves behind line padding) are not
+    # content: dropping them keeps real text out of the scrollback --
+    # the buffer is padded with fresh blanks anyway. Interior blanks
+    # (a blank line between two outputs) are content and stay.
+    while new_rows and all(c.data in (" ", "") for c in new_rows[-1]):
+        new_rows.pop()
+
+    # -- redistribute: newest rows to the buffer, older to history -------
+    total = len(new_rows)
+    keep = max(0, total - new_lines)
+    buf_rows = new_rows[keep:]
+    screen.history = screen.history._replace(
+        top=deque((as_row(r) for r in new_rows[:keep]),
+                  maxlen=screen.history.top.maxlen),
+        bottom=deque(
+            (as_row(r)
+             for row in screen.history.bottom
+             for r in _reflow_row([row[x] for x in range(old_cols)],
+                                  new_cols)[0]),
+            maxlen=screen.history.bottom.maxlen))
+    for y in range(new_lines):
+        screen.buffer[y] = as_row(buf_rows[y]) if y < len(buf_rows) \
+            else as_row(())
+
+    # -- cursor + geometry ------------------------------------------------
+    if hit is not None:
+        cy, cx = hit
+        screen.cursor.y = max(0, min(cy - keep, new_lines - 1))
+        screen.cursor.x = max(0, min(cx, new_cols - 1))
+    else:
+        screen.cursor.y = max(0, min(screen.cursor.y, new_lines - 1))
+        screen.cursor.x = max(0, min(screen.cursor.x, new_cols - 1))
+    screen.lines, screen.columns = new_lines, new_cols
+    screen.set_margins()
+    screen.dirty.update(range(new_lines))
 
 
 class Session:

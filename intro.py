@@ -19,9 +19,12 @@ living part of the screen model:
   out of view. On the way out it purges its rows from the scrollback, so
   scrolling back up never reveals frozen animation frames.
 * If anything else draws over the animation region (full-screen apps
-  like vim/less, a screen clear, a window resize), the next tick detects
-  that the region no longer holds the frame we painted and stops the
-  animation, leaving the terminal in full control of the window.
+  like vim/less, a screen clear), the next tick detects that the region
+  no longer holds the frame we painted and stops the animation, leaving
+  the terminal in full control of the window. A window resize does not
+  kill it: ``rescale()`` rebuilds the scene for the new geometry and
+  transplants the simulation state, so the disk keeps turning (the
+  tick's geometry check remains only as a safety net).
 
 Painting writes cells directly into the pyte screen (one ``Char`` per
 cell: the simulation's ASCII character with its truecolor hex
@@ -128,13 +131,19 @@ class ScreenAnimation:
     * ``tick()`` renders and paints one frame; it returns ``False`` --
       and sets ``active = False`` for good -- when the animation has
       scrolled fully out of view (``_scroll_offset() >= _rows``), when
-      its region has been overwritten by other content, or when the
-      window was resized. It never resurrects itself. When it stops, the
-      animation's rows are purged from the scrollback
-      (``_purge_history()``): what scrolled off is a frozen copy of the
-      last painted frame, dead art nobody asked to keep, so scrolling
-      back up after the animation is gone shows the terminal's real
-      history instead of the disk.
+      its region has been overwritten by other content, or (safety net)
+      when the geometry changed without ``rescale()`` being called. It
+      never resurrects itself. When it stops, the animation's rows are
+      purged from the scrollback (``_purge_history()``): what scrolled
+      off is a frozen copy of the last painted frame, dead art nobody
+      asked to keep, so scrolling back up after the animation is gone
+      shows the terminal's real history instead of the disk.
+    * ``rescale()`` adapts the animation to a resized screen: the
+      engine's state is resolution-independent (particles in physical
+      3-D coordinates, the presence field in polar bins, time as a
+      frame counter), so the scene is rebuilt for the new grid and the
+      old state transplanted -- the simulation resumes exactly where it
+      paused instead of restarting.
 
     Subclasses provide ``_build_scene()`` (set ``self._scene`` and
     ``self._rows``; return ``False`` to refuse) and may override
@@ -217,6 +226,80 @@ class ScreenAnimation:
             return False
         self._render_and_paint(offset)
         return True
+
+    def rescale(self):
+        """Rebuild the animation for the screen's current geometry.
+
+        Called by the GUI's resize commit, after the screen (and its
+        reflowed content) is already at the new size. The engine keeps
+        its state in resolution-independent form -- ``Infall`` particles
+        in physical 3-D coordinates (the camera is only used to place
+        them initially and to project them when rendering), the
+        disk-presence field in polar bins, and time as a plain frame
+        counter -- so the scene is rebuilt for the new grid via
+        ``_build_scene()`` and the old state (``frame``, ``pgrid``,
+        ``t_end``, and the particle system itself) is transplanted into
+        it. The simulation then resumes exactly where it paused: the
+        disk keeps turning at the new resolution, no restart. The only
+        genuinely new piece is the per-geometry lens map, which
+        ``blackhole.get_lens`` caches (~40 ms per new size, once).
+
+        This does *not* purge the scrollback: once a resize reflow has
+        re-wrapped ``history.top``, the animation's old-geometry frames
+        can no longer be told apart from re-wrapped shell text, so the
+        GUI calls ``purge_history()`` *before* the reflow (frames that
+        already scrolled off may remain -- a bounded, documented
+        artifact). The baseline is re-recorded here so the purge and
+        scroll-out accounting stay correct across the resize. Returns
+        ``False`` -- and stops the animation for good -- when the new
+        geometry is too small to host it (subclass ``_build_scene``
+        refuses). A no-op returning ``True`` when nothing changed.
+        """
+        if not self.active:
+            return False
+        geometry = (self.screen.lines, self.screen.columns)
+        if geometry == self._geometry:
+            return True
+        old_scene = self._scene
+        if not self._build_scene():
+            self.active = False
+            return False
+        new_scene = self._scene
+        new_scene.frame = old_scene.frame
+        new_scene.pgrid = old_scene.pgrid
+        new_scene.t_end = old_scene.t_end
+        if hasattr(old_scene, "t_release"):
+            new_scene.t_release = old_scene.t_release
+        new_scene.sim = old_scene.sim
+        if new_scene.sim is not None:
+            # Infall keeps a camera reference; it is only ever used for
+            # rendering-side projection, so point it at the new scene's.
+            new_scene.sim.cam = new_scene.cam
+        self._geometry = geometry
+        self._history_base = len(self.screen.history.top)
+        self._render_and_paint(0)
+        # Re-park the cursor on the new bottom row, like start() does.
+        # Without this the cursor stays on the old bottom row -- which
+        # the taller screen turns into an animation row -- and the
+        # shell's next prompt lands inside the frame, tripping the
+        # region-intact check. (Cost: a prompt drawn before the resize
+        # sits in the band the frame repaints over; the shell redraws
+        # it on the next line.)
+        self.screen.cursor.x = 0
+        self.screen.cursor.y = self.screen.lines - 1
+        return True
+
+    def purge_history(self):
+        """Remove this animation's rows from the scrollback (public).
+
+        The GUI calls this before a resize reflow rewrites
+        ``history.top``: afterwards the animation's old-geometry frames
+        are merged into re-wrapped shell text and can no longer be
+        identified, so this is the last moment they can be cleaned up.
+        Idempotent in practice -- ``rescale()`` re-baselines right
+        after, and every stop path purges exactly once.
+        """
+        self._purge_history()
 
     # -- internals ---------------------------------------------------------
 

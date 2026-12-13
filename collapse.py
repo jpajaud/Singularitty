@@ -23,14 +23,17 @@ The pieces:
 
 Like the startup intro (intro.py), the animation is painted directly
 into the pyte screen buffer, keeps running from a QTimer, and stops for
-good when its region is overwritten, when the window is resized, or --
-per the persistent-disk design -- when the whole animation has scrolled
-out of the window. That whole lifecycle lives in the shared
-``intro.ScreenAnimation`` base (the intro animation subclasses it too);
-this module adds the collapse's scene, its scrollback re-baselining,
-and the persistent disk: once every particle is swallowed the presence
-field freezes (``_PersistInfall``), so the disk keeps glowing and
-rotating until it scrolls away.
+good when its region is overwritten or -- per the persistent-disk design
+-- when the whole animation has scrolled out of the window. A window
+resize does *not* stop it: the shared ``intro.ScreenAnimation`` base
+rescales the scene onto the new geometry and transplants the
+simulation state (the captured letters keep their physical positions,
+so they simply re-project at the new resolution). That whole lifecycle
+lives in the base (the intro animation subclasses it too); this module
+adds the collapse's scene, its scrollback re-baselining, and the
+persistent disk: once every particle is swallowed the presence field
+freezes (``_PersistInfall``), so the disk keeps glowing and rotating
+until it scrolls away.
 """
 
 import time

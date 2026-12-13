@@ -660,8 +660,12 @@ touches the animation by scrolling it off the top.
   fails this check, and the animation yields the window to the
   terminal for good. (Verified: vim starts → animation stops → vim
   owns the window → shell still usable after `:qa!`.)
-* **Resized.** A window resize changes the geometry the frame was
-  painted for; the animation stops rather than fight the new layout.
+* **Resized** (safety net). The GUI's debounced resize commit calls
+  `rescale()` (§9), which rebuilds the scene for the new geometry and
+  transplants the simulation state, so the animation normally never
+  sees a geometry change; the tick's geometry check remains for any
+  path that resizes the screen directly (and is what the unit tests
+  pin).
 
 While the window is hidden (`isVisible()` false) the tick skips
 rendering, so a minimized window burns no CPU on unseen frames.
@@ -698,8 +702,9 @@ loop or running in slow motion.
 Unit tests pin `paint_frame` (character, hex color, row offset,
 `max_rows`), `Animation.start()` (cursor parked at the bottom), and all
 three stop conditions (scroll-out via synthetic linefeeds, overwrite via
-`ESC[2J`, resize) — including the scrollback purge on every stop path —
-plus the too-small-screen refusal. The full behavior
+`ESC[2J`, resize — the tick safety net, §9) — including the scrollback
+purge on every stop path — plus the too-small-screen refusal and the
+`rescale()` state transplant. The full behavior
 was verified end-to-end offscreen: prompt at the bottom with no
 keypress, animation still running past the old 5 s cap, commands and
 readline editing working mid-animation, permanent stop after scrolling
@@ -732,10 +737,10 @@ disk turns above it.
 
 Once every particle is swallowed the disk **persists** (like the intro)
 and scrolls away with subsequent output; the animation stops for good
-only when the whole animation has scrolled out of the window, when its
-region is overwritten, or when the window is resized. An empty screen
-falls back to the engine's built-in `DEFAULT_TEXT` so the effect always
-happens.
+only when the whole animation has scrolled out of the window or when
+its region is overwritten (a window resize rescales it instead — §9).
+An empty screen falls back to the engine's built-in `DEFAULT_TEXT` so
+the effect always happens.
 
 When an animation stops, its rows are **purged from the scrollback**
 (`ScreenAnimation._purge_history`): what scrolled off is a frozen copy
@@ -844,3 +849,139 @@ refusal, and `_PersistInfall`'s freeze. `gui_smoke_test.py` runs the
 whole flow offscreen: type `clear` through real key events, the erase
 hook starts the animation, the fresh prompt and cursor are on the
 bottom row, and the region above is painted.
+
+---
+
+## 9. Resize: reflow and animation rescale (GUI)
+
+### 9.1 The problem
+
+Resizing the window changed the grid but never the *text*: pyte's
+`Screen.resize` pads new columns and clips the right edge on a shrink,
+so a line soft-wrapped at 80 columns stayed wrapped at 80 columns
+forever, and narrowing a window destroyed content a re-wrap could have
+saved ("whatever is on the terminal stays fixed"). The resize plumbing
+itself (resizeEvent → Session.resize → TIOCSWINSZ → SIGWINCH) was
+already fine and tested; what was missing was re-wrapping — and a
+policy for the animations, which the old design killed on any resize.
+
+### 9.2 Reflow: `core.reflow`
+
+pyte records no per-row soft-wrap flag (the `wrap` field on its
+`Savepoint` is the pending-wrap cursor state, unrelated), so wrap
+points are **inferred**: a row counts as wrapped when its last cell
+holds visible content (or a wide-char stub, meaning a wide char filled
+the last two columns) — the cursor hit the right margin. The whole row
+sequence (`history.top` + buffer) is joined into logical lines, re-wrapped
+at the new width (wcwidth-aware; wide chars are never split and get a
+regenerated stub cell; combining marks merge into the previous cell),
+and redistributed **tail-first**: the newest `new_lines` rows land in
+the buffer, overflow stays in `history.top` (dropping past its maxlen),
+and trailing visually-blank rows are dropped before distribution —
+otherwise the space rows a re-wrap leaves behind line padding would
+push real content into the scrollback (caught by
+`test_narrow_reraps_instead_of_clipping`). Interior blank rows are
+content and stay. The cursor follows its content through the join and
+re-wrap (a pending wrap at the old margin lands after the last
+character); `history.bottom` rows re-wrap individually — no join across
+the bottom/buffer boundary, whose adjacency is unknowable.
+
+**Known artifacts of inference** (all bounded, none data-destroying):
+
+* a line that *legitimately* ends with a character in the very last
+  column is indistinguishable from a wrapped one and gets joined with
+  the next line (rare; heals on the next full redraw of that region);
+* a combining mark stranded at a re-wrap boundary with nothing to
+  merge into is dropped (pyte would have merged it into the previous
+  row's last cell);
+* callers gate the call: the alternate screen (vim/less — real
+  terminals don't reflow it either) and DECAWM-off (nothing could have
+  wrapped; every full row would look "wrapped") skip reflow entirely,
+  and row-count-only changes need none.
+
+The TUI never reflows: the host terminal re-wraps for itself, so
+`term.py`'s SIGWINCH path is untouched.
+
+### 9.3 Debounced commit: `gui._commit_resize`
+
+`resizeEvent` no longer resizes anything. It snaps back out of any
+history view, freezes the animation timer, repaints the old grid
+letterboxed, and (re)starts a single-shot timer (`RESIZE_SETTLE_MS`,
+150 ms). The commit then runs, in this order:
+
+1. **purge** a running animation's history rows (`purge_history()`) —
+   after the reflow rewrites `history.top`, its old-geometry frames are
+   merged into re-wrapped shell text and can no longer be identified;
+2. **reflow** on a width change (gates above);
+3. **`Session.resize`** — bookkeeping + TIOCSWINSZ (SIGWINCH to the
+   shell); pyte's own resize is a no-op afterwards, the screen is
+   already at the new geometry;
+4. **`anim.rescale()`** — after the reflow, which would otherwise
+   mangle the animation's rows;
+5. repaint.
+
+Why debounce at all: reflow is inference-based and a plain pyte
+resize is lossy on a shrink, so applying either per pixel of a drag
+would both thrash and destroy content; once per gesture is correct.
+Side benefit: the shell gets one SIGWINCH per gesture instead of one
+per pixel (fewer full redraws of ncurses apps).
+
+### 9.4 Animations survive: `ScreenAnimation.rescale`
+
+The engine's state turned out to be almost entirely
+**resolution-independent**, so a resize can transplant it instead of
+restarting the simulation (the user-visible "disk re-forms" failure
+mode only happens if you rebuild *from the captured text*):
+
+* `Infall` particles live in **physical 3-D coordinates**; the camera
+  is used only to place them initially and to project them when
+  rendering. The same particle system drops into a scene built for the
+  new grid and the letters re-project at the new resolution.
+* the disk-presence field `pgrid` is **polar-binned**
+  (`NR_BINS × NA_BINS`), independent of the character grid;
+* time is a plain **frame counter** (`t = frame / fps`) and disk
+  shading is a deterministic function of time + lens + `pgrid`.
+
+So `rescale()` rebuilds the scene via the subclass `_build_scene()`
+(which recomputes `_rows` and still refuses tiny screens) and copies
+`frame`, `pgrid`, `t_end`/`t_release`, and the `sim` object itself
+from the old scene; the simulation then resumes exactly where it
+paused. The only genuinely new piece is the per-geometry `LensMap`
+ray-trace (~40 ms per new size, cached by `blackhole.get_lens`) — once
+per settled gesture, off the hot path. The star field differs slightly
+between geometries (`LensMap._make_stars` is per-camera); it reads as
+background noise.
+
+Two ordering bugs found while wiring this up, both pinned by tests:
+
+* **cursor re-park**: `rescale()` must park the cursor on the *new*
+  bottom row. Otherwise it stays on the old bottom row — which a
+  taller screen turns into an animation row — and the shell's next
+  prompt lands inside the frame, tripping the region-intact check and
+  killing the animation one tick after the resize (this is exactly
+  what the first integration run showed). Cost: a prompt drawn before
+  the resize sits in the band the frame repaints over; the shell
+  redraws it on the next line.
+* **purge before reflow** (§9.3 step 1): the purge accounting
+  (`_history_base` + `_rows`) is only valid against the pre-reflow
+  scrollback. Frames that already scrolled off may remain after a
+  resize — bounded, documented, and only for the old geometry.
+
+The GUI freezes ticking during the drag (`resizeEvent` stops the
+animation timer) so no frame is painted over rows that are about to be
+re-wrapped, and the tick's geometry check stays as a safety net for
+resizes that bypass the commit path.
+
+### 9.5 Testing
+
+`ReflowTests` pin the join/rerap semantics (widen joins, narrow
+re-wraps without clipping, short rows never join, scrollback re-joins,
+cursor follows content, pending-wrap landing, wide chars unsplit,
+no-op on unchanged width, blank padding on shrink). `IntroTests` /
+`CollapseTests` pin `rescale()` (state carried, scene rebuilt, ticks
+continue, tiny-screen refusal, no-op when unchanged) and the public
+`purge_history()`. `gui_smoke_test.py` runs it end-to-end offscreen:
+a 150-char line wrapped at 80 columns re-joins into a 100-column row
+after a widened resize, the resize still propagates to the session,
+and a running intro survives a drag (frozen mid-gesture, rescaled at
+commit, frames advancing afterwards).

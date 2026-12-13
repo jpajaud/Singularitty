@@ -4,9 +4,10 @@
 Drives a real Session + TerminalWidget through Qt's event loop with
 QT_QPA_PLATFORM=offscreen: shell startup, typed command execution,
 scrollback wheel paging (including the animation freeze/purge
-contract), window resize, and child exit. Painting runs offscreen
-(raster); the painter's color/key logic is covered by test_units.py
-instead.
+contract), window resize (propagation, reflow, animation rescale),
+and child exit.
+Painting runs offscreen (raster); the painter's color/key logic is
+covered by test_units.py instead.
 
 Run: .venv/bin/python gui_smoke_test.py
 """
@@ -228,11 +229,52 @@ def main():
             "blank rows left at the head of the scrollback"
         print("ok    leading blank rows trimmed on wheel-up")
 
+        # --- resize reflows: a line soft-wrapped at 80 columns re-joins
+        # into one row when the window widens (the commit is debounced,
+        # so pump past RESIZE_SETTLE_MS before asserting)
+        session.write_input(b"printf 'A%.0s' $(seq 1 150); echo\r")
+        wait_for(app, session, "AAAA")
+        pump(app, 0.3)
+        widget.resize(100 * widget._cell_w, 24 * widget._cell_h)
+        pump(app, 0.5)
+        assert (session.rows, session.cols) == (24, 100), \
+            f"widened resize gave {session.rows}x{session.cols}"
+        row_texts = ["".join(session.screen.buffer[y][x].data
+                             for x in range(session.cols))
+                     for y in range(session.rows)]
+        assert any(t.count("A") == 100 for t in row_texts), \
+            "widened window did not re-join the wrapped line"
+        print("ok    widening re-joins soft-wrapped lines (reflow)")
+
         widget.resize(40 * widget._cell_w, 10 * widget._cell_h)
         pump(app, 0.3)
         assert (session.rows, session.cols) == (10, 40), \
             f"resize gave {session.rows}x{session.cols}"
         print("ok    window resize propagates to session")
+
+        # --- a running animation survives a resize: frozen during the
+        # drag (nothing committed mid-gesture), one clean rescale at
+        # commit, still animating afterwards
+        widget.start_intro()
+        anim = widget._animation
+        assert anim is not None and anim.active, "intro did not start"
+        frame_before = anim._scene.frame
+        widget.resize(60 * widget._cell_w, 20 * widget._cell_h)
+        pump(app, 0.1)                    # shorter than the debounce
+        assert (session.rows, session.cols) == (10, 40), \
+            "resize committed mid-drag"
+        assert widget._animation is anim and anim.active, \
+            "animation died during the drag"
+        pump(app, 0.5)                    # past the debounce
+        assert (session.rows, session.cols) == (20, 60), \
+            f"resized gave {session.rows}x{session.cols}"
+        assert widget._animation is anim and anim.active, \
+            "animation did not survive the resize"
+        assert anim._scene.frame >= frame_before, "simulation restarted"
+        pump(app, 0.3)
+        assert widget._animation is anim and anim.active, \
+            "animation died after rescaling"
+        print("ok    running animation rescales across a resize")
 
         session.write_input(b"exit\r")
         deadline = time.monotonic() + 5

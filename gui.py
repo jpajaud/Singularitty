@@ -33,6 +33,13 @@ Notes:
       screen on any new output, and the animations freeze while the
       history view is active (they purge their own rows from the
       scrollback once they stop -- see intro.ScreenAnimation).
+    * Window resizes are debounced (``RESIZE_SETTLE_MS``): the grid is
+      rebuilt once the drag settles, re-wrapping text to the new width
+      (``core.reflow`` -- wrapped lines re-join when widening, re-wrap
+      instead of clipping when narrowing; the alternate screen is never
+      reflowed). A running animation freezes during the drag and is
+      rescaled onto the new geometry at commit, so the black hole
+      survives resizes without restarting.
     * The cursor is a steady block; blink is not rendered.
     * Bold follows the Konsole convention: intense palette variants
       (see palette.py), not a bold font weight.
@@ -49,7 +56,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 import intro
 from attrs import resolve
 from collapse import CollapseAnimation, LineTracker, capture_screen_text
-from core import DEFAULT_COLS, DEFAULT_ROWS, Session
+from core import DEFAULT_COLS, DEFAULT_ROWS, Session, reflow
 from keys import encode_key, modifier_flags
 from palette import load_colorscheme, load_default_palette
 
@@ -65,6 +72,15 @@ REPOSITION_WINDOW = 0.5
 # ?1049h is the alternate screen vim/less switch to -- never a shell
 # `clear`, so erases taken there never arm a collapse.
 ALT_SCREEN_MODE = 1049 << 5
+# DECAWM (autowrap), same encoding: without it nothing soft-wraps, so a
+# width change must not reflow (every full row would look "wrapped").
+DECAWM_MODE = 7 << 5
+
+# Resize debounce: the window resize is committed this long after the
+# last resizeEvent. Reflow infers wrap points and a plain pyte resize
+# would clip content a shrink could have re-wrapped, so the grid is
+# only rebuilt once per drag gesture, never per pixel.
+RESIZE_SETTLE_MS = 150
 
 FONT_CANDIDATES = ("DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono",
                    "Hack", "Nimbus Mono PS", "monospace")
@@ -149,6 +165,14 @@ class TerminalWidget(QWidget):
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(int(1000 / intro.DEFAULT_FPS))
         self._anim_timer.timeout.connect(self._anim_tick)
+        # Resize debounce timer: resizeEvent only freezes the animation
+        # and repaints the old grid; _commit_resize applies the new
+        # geometry (reflow + Session.resize + animation rescale) once
+        # the drag settles.
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(RESIZE_SETTLE_MS)
+        self._resize_timer.timeout.connect(self._commit_resize)
         session.screen.erase_hook = self._on_screen_erase
         self._retune_paging()
         self._scroll_accum = 0.0   # fractional wheel rows, see wheelEvent
@@ -313,11 +337,53 @@ class TerminalWidget(QWidget):
         while (screen.history.position < screen.history.size
                and screen.history.bottom):
             screen.next_page()
+        # The geometry change is *not* applied here: reflow infers wrap
+        # points and a plain pyte resize clips what a shrink could have
+        # re-wrapped, so both wait for the drag to settle (debounced),
+        # and the animations freeze meanwhile -- ticking would repaint
+        # frames over rows that are about to be re-wrapped. Until then
+        # the old grid keeps painting, letterboxed in the new window.
+        self._anim_timer.stop()
+        self._resize_timer.start()
+        self.update()
+
+    def _commit_resize(self):
+        """Apply a settled window resize: reflow, resize, rescale.
+
+        Order matters. A running animation first purges its
+        old-geometry frames from the scrollback (the reflow would make
+        them unidentifiable), then the screen is re-wrapped at the new
+        width (reflow rebuilds scrollback + buffer; skipped on the
+        alternate screen and with autowrap off, where nothing can or
+        should re-wrap), then ``Session.resize`` updates the bookkeeping
+        and propagates the new size to the PTY (the kernel sends
+        SIGWINCH to the shell), and finally the animation is rescaled
+        onto the new geometry -- after the reflow, which would otherwise
+        mangle its rows -- so the black hole keeps running through
+        resizes instead of stopping.
+        """
+        screen = self.session.screen
         cols = max(1, self.width() // self._cell_w)
         rows = max(1, self.height() // self._cell_h)
+        anim = self._animation
+        if anim is not None and anim.active:
+            # The animation's old-geometry frames leave the scrollback
+            # *before* the reflow rewrites it -- once merged into
+            # re-wrapped shell text they can no longer be identified.
+            anim.purge_history()
+        if (cols != screen.columns
+                and DECAWM_MODE in screen.mode
+                and ALT_SCREEN_MODE not in screen.mode):
+            reflow(screen, screen.columns, cols, rows)
         if self.session.resize(rows, cols):
             self._retune_paging()
-            self.update()
+        if anim is not None and anim.active:
+            if not anim.rescale():
+                # New geometry too small to host it: stop for good.
+                self._animation = None
+            else:
+                self._anim_timer.start()
+        self.update()
 
     def _sync_title(self):
         # The shell sets its own title via OSC sequences; keep the
@@ -331,6 +397,7 @@ class TerminalWidget(QWidget):
         self._notifier.setEnabled(False)
         self._title_timer.stop()
         self._anim_timer.stop()
+        self._resize_timer.stop()
         super().closeEvent(event)
 
     # -- painting ---------------------------------------------------------------

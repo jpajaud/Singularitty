@@ -21,7 +21,7 @@ import collapse
 import gui
 import intro
 from attrs import color_index, parse_hex, resolve
-from core import TolerantScreen
+from core import TolerantScreen, reflow
 from keys import encode_key
 from palette import load_colorscheme, load_default_palette
 from render_ansi import frame_to_ansi
@@ -368,6 +368,48 @@ class IntroTests(unittest.TestCase):
         self.assertFalse(anim.active)
         self.assertFalse(anim.tick())
 
+    def test_rescale_rebuilds_and_carries_state(self):
+        # A resize no longer kills the animation: the scene is rebuilt
+        # for the new geometry with the simulation state transplanted
+        # (frame counter, presence grid, particles), so it keeps running.
+        screen, anim, _ = self._started()      # 20x6, max_rows=2
+        anim.tick()
+        old_scene = anim._scene
+        frame = old_scene.frame
+        screen.resize(30, 10)                  # (lines, columns)
+        self.assertTrue(anim.rescale())
+        self.assertTrue(anim.active)
+        self.assertIsNot(anim._scene, old_scene)
+        self.assertGreaterEqual(anim._scene.frame, frame)
+        self.assertEqual(anim._geometry, (30, 10))
+        # The new frame is painted over the resized screen...
+        self.assertNotEqual(screen.buffer[0][0].fg, "default")
+        # ...and ticking continues (geometry + region checks pass).
+        self.assertTrue(anim.tick())
+
+    def test_rescale_is_noop_when_geometry_unchanged(self):
+        screen, anim, _ = self._started()
+        scene = anim._scene
+        self.assertTrue(anim.rescale())
+        self.assertIs(anim._scene, scene)
+
+    def test_rescale_stops_when_new_geometry_too_small(self):
+        screen, anim, _ = self._started()
+        screen.resize(1, 20)                   # no row left to host it
+        self.assertFalse(anim.rescale())
+        self.assertFalse(anim.active)
+
+    def test_purge_history_removes_owned_rows(self):
+        # Public purge: the GUI calls it before a resize reflow rewrites
+        # the scrollback, which is the last moment the animation's
+        # old-geometry frames can be identified.
+        screen, anim, stream = self._started()  # _rows = 2
+        stream.feed(b"\n")                      # animation row 0 -> history
+        self.assertTrue(anim.tick())
+        self.assertEqual(len(screen.history.top), 1)
+        anim.purge_history()
+        self.assertEqual(len(screen.history.top), 0)
+
     def test_scroll_out_purges_animation_rows_from_history(self):
         # Once the animation has scrolled fully out of view and stopped
         # for good, its rows must leave the scrollback too -- scrolling
@@ -472,6 +514,96 @@ class ScrollbackTests(unittest.TestCase):
                             for row in screen.history.top))
         gui.trim_blank_history(screen)
         self.assertEqual(len(screen.history.top), 0)
+
+
+class ReflowTests(unittest.TestCase):
+    """core.reflow: text re-wrapping on width change (the GUI resize)."""
+
+    @staticmethod
+    def _text(screen, y):
+        return "".join(screen.buffer[y][x].data
+                       for x in range(screen.columns)).rstrip()
+
+    def _fed(self, chunks, cols, lines, history=100):
+        screen = TolerantScreen(cols, lines, history=history)
+        stream = pyte.ByteStream(screen)
+        for chunk in chunks:
+            stream.feed(chunk)
+        return screen
+
+    def test_widen_joins_soft_wrapped_line(self):
+        # At 10 columns both lines fill their row and soft-wrap; widened
+        # to 20 they must re-join into a single line.
+        screen = self._fed([b"ABCDEFGHIJ\r\nKLMNOPQRST\r\n"], 10, 4)
+        reflow(screen, 10, 20, 4)
+        self.assertEqual(self._text(screen, 0), "ABCDEFGHIJKLMNOPQRST")
+        self.assertEqual(self._text(screen, 1), "")
+        self.assertEqual(len(screen.history.top), 0)
+
+    def test_narrow_reraps_instead_of_clipping(self):
+        # A 16-char line on a 20-col screen never wrapped; narrowing to
+        # 8 re-wraps it into two full rows -- nothing is lost (pyte's
+        # plain resize would clip the right half away).
+        screen = self._fed([b"ABCDEFGHIJKLMNOP\r\n"], 20, 3)
+        reflow(screen, 20, 8, 3)
+        self.assertEqual([self._text(screen, y) for y in range(3)],
+                         ["ABCDEFGH", "IJKLMNOP", ""])
+
+    def test_short_rows_never_join(self):
+        # Rows that do not end in content at the margin stay separate.
+        screen = self._fed([b"AB\r\nCD\r\n"], 10, 3)
+        reflow(screen, 10, 20, 3)
+        self.assertEqual((self._text(screen, 0), self._text(screen, 1)),
+                         ("AB", "CD"))
+
+    def test_history_rows_rejoin_on_widen(self):
+        # The scrollback re-wraps too: wrapped lines that already
+        # scrolled off come back as single rows.
+        screen = self._fed(
+            [b"AAAAAAAAAA\r\nBBBBBBBBBB\r\n\r\n"] + [b"x\r\n"] * 6,
+            10, 4)
+        self.assertGreater(len(screen.history.top), 0)
+        reflow(screen, 10, 20, 4)
+        texts = ["".join(row[x].data for x in range(20)).rstrip()
+                 for row in screen.history.top]
+        self.assertIn("AAAAAAAAAABBBBBBBBBB", texts)
+
+    def test_cursor_follows_its_content(self):
+        screen = self._fed([b"ABCDEFGHIJ\r\nKLMNOPQRST\r\n"], 10, 4)
+        screen.cursor.x, screen.cursor.y = 5, 1   # mid second row
+        reflow(screen, 10, 20, 4)
+        # The rows joined into buffer row 0; the cursor is 15 chars in.
+        self.assertEqual((screen.cursor.x, screen.cursor.y), (15, 0))
+
+    def test_pending_wrap_at_margin_lands_after_last_char(self):
+        # Cursor sitting at x == columns (pending wrap): after a widen it
+        # lands right after the last character, still on the same line.
+        screen = self._fed([b"ABCDEFGHIJ"], 10, 2)
+        self.assertEqual(screen.cursor.x, 10)
+        reflow(screen, 10, 20, 2)
+        self.assertEqual((screen.cursor.x, screen.cursor.y), (10, 0))
+
+    def test_wide_char_is_never_split(self):
+        # 你 occupies two cells; on a 3-col screen the second one has no
+        # room for its stub. Re-wrapping must keep both glyphs whole.
+        screen = self._fed(["你你".encode("utf-8")], 3, 2)
+        reflow(screen, 3, 5, 2)
+        self.assertEqual(self._text(screen, 0), "你你")
+
+    def test_noop_when_width_unchanged(self):
+        screen = self._fed([b"AB\r\n"], 10, 2)
+        reflow(screen, 10, 10, 5)
+        self.assertEqual((screen.lines, screen.columns), (2, 10))
+        self.assertEqual(self._text(screen, 0), "AB")
+
+    def test_shrink_pads_bottom_with_blanks(self):
+        # Widening joins rows and frees space at the bottom: the buffer
+        # keeps its height, padded with blank rows.
+        screen = self._fed([b"0123456789\r\nabcdefghij\r\n"], 10, 4)
+        reflow(screen, 10, 20, 4)
+        self.assertEqual(self._text(screen, 0), "0123456789abcdefghij")
+        self.assertEqual([self._text(screen, y) for y in (1, 2, 3)],
+                         ["", "", ""])
 
 
 class EraseHookTests(unittest.TestCase):
@@ -666,6 +798,30 @@ class CollapseTests(unittest.TestCase):
         screen = TolerantScreen(20, 3, history=10)
         anim = collapse.CollapseAnimation(screen, ["x", "y", "z"])
         self.assertFalse(anim.start())
+        self.assertFalse(anim.active)
+
+    def test_rescale_carries_particles_and_keeps_running(self):
+        # The collapse survives a resize: the same particle system (with
+        # its physical positions and the frozen-presence subclass) is
+        # transplanted into a scene rebuilt for the new geometry, so the
+        # letters keep falling where they were -- no restart.
+        screen, anim = self._started()          # 20x6, _rows = 5
+        anim.tick()
+        old_scene = anim._scene
+        old_sim = old_scene.sim
+        frame = old_scene.frame
+        screen.resize(30, 10)                   # (lines, columns)
+        self.assertTrue(anim.rescale())
+        self.assertTrue(anim.active)
+        self.assertIs(anim._scene.sim, old_sim)
+        self.assertGreaterEqual(anim._scene.frame, frame)
+        self.assertEqual(anim._rows, 29)        # new lines - 1 (prompt row)
+        self.assertTrue(anim.tick())            # still running
+
+    def test_rescale_refuses_tiny_new_geometry(self):
+        screen, anim = self._started()
+        screen.resize(2, 20)                    # ny < 4: refuse
+        self.assertFalse(anim.rescale())
         self.assertFalse(anim.active)
 
     def test_persist_infall_freezes_presence_after_infall(self):
