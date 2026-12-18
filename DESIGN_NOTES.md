@@ -30,7 +30,6 @@ typing `clear` collapses the whole screen into (section 8).
 | `intro.py` | Persistent black hole animation painted into the top of the screen; scroll-aware, stops when out of view or overwritten; also the shared paint helpers for the collapse (see section 7) |
 | `collapse.py` | The `clear` collapse: captures the whole screen and feeds it to the black hole; keystroke trigger, persistent disk (see section 8) |
 | `keys.py` | Pure `QKeyEvent` → PTY byte encoder (xterm conventions) |
-| `singularitty.desktop` | KDE launcher entry (copy to `~/.local/share/applications/`) |
 | `smoke_test.py` | TUI end-to-end harness (runs term.py in a PTY). `.venv/bin/python smoke_test.py` |
 | `gui_smoke_test.py` | GUI offscreen integration test (`QT_QPA_PLATFORM=offscreen`), including the `clear` collapse |
 | `test_units.py` | Unit tests: attribute resolution, SGR renderer, key encoding, palette, intro, erase hook, line tracker, collapse |
@@ -599,11 +598,13 @@ Konsole, or reconstruct from the values above).
   `QFontMetrics.horizontalAdvance("M")` / `.height()` / `.ascent()`.
 - Window title: `Singularitty`, or `Singularitty — <shell title>` once
   the shell sets one via OSC (synced on a 500 ms timer).
-- `app.setDesktopFileName("singularitty")` + the bundled `.desktop` entry
-  (`singularitty.desktop`, install by copying to
-  `~/.local/share/applications/`)
-  give KDE launcher/Wayland app-id integration. Note the `Exec=` path is
-  absolute — update it if the project moves.
+- `app.setDesktopFileName("singularitty")` still sets the Wayland/KDE
+  app-id. A bundled `singularitty.desktop` launcher entry used to ship
+  alongside it (install by copying to `~/.local/share/applications/`);
+  it has been deleted — its `Exec=` path pointed at the pre-rename
+  checkout and nothing kept it current. Recreate it if desktop-launcher
+  integration is wanted again, with an absolute `Exec=` path matching
+  wherever the project lives.
 - Environment: KDE Plasma 6.3.6, Debian 13 (trixie), **Wayland** session —
   plain Qt windows are unrestricted there; nothing in this design needs
   X11-only APIs.
@@ -876,15 +877,36 @@ sequence (`history.top` + buffer) is joined into logical lines, re-wrapped
 at the new width (wcwidth-aware; wide chars are never split and get a
 regenerated stub cell; combining marks merge into the previous cell),
 and redistributed **tail-first**: the newest `new_lines` rows land in
-the buffer, overflow stays in `history.top` (dropping past its maxlen),
-and trailing visually-blank rows are dropped before distribution —
-otherwise the space rows a re-wrap leaves behind line padding would
-push real content into the scrollback (caught by
-`test_narrow_reraps_instead_of_clipping`). Interior blank rows are
-content and stay. The cursor follows its content through the join and
-re-wrap (a pending wrap at the old margin lands after the last
-character); `history.bottom` rows re-wrap individually — no join across
-the bottom/buffer boundary, whose adjacency is unknowable.
+the buffer, overflow stays in `history.top` (dropping past its maxlen).
+
+Two stripping rules keep padding from masquerading as content:
+
+* **per logical line:** trailing spaces (and wide-char stubs) are
+  stripped from each joined line before re-wrapping. Without this, the
+  padding spaces of an old wide row re-wrap into *real blank rows* at
+  the narrow width; widening then leaves them as interior gaps and the
+  scrollback desyncs (the "extra space" bug: shrink splits a line,
+  widen re-joins it, and the split's blank companion survives between
+  content rows). A line that was all spaces keeps one blank cell, so
+  genuine interior blank lines are preserved.
+* **sequence level:** trailing visually-blank rows (the empty screen
+  below the cursor) are dropped before distribution — otherwise the
+  blanks a re-wrap leaves would push real content into the scrollback
+  (caught by `test_narrow_reraps_instead_of_clipping`).
+
+The cursor follows its content through the join and re-wrap. When it
+sat in the stripped trailing padding of its line (pending wrap at the
+old margin, or just past the last character — the shell's input line),
+the exact target runs off the re-wrapped segment and the fallback
+anchors it on the **first row of its own re-wrapped line** when that
+line now spans several rows; single-row lines keep the exact
+end-of-content column. The first-row anchoring is deliberate (§9.6):
+the shell's SIGWINCH redraw is "\r + erase-line + reprint", and \r
+lands on column 0 of whatever row the cursor is on — a cursor left on
+a lower row of a wrapped input line orphans the rows above it and
+duplicates the prompt on every redraw. `history.bottom` rows re-wrap
+individually — no join across the bottom/buffer boundary, whose
+adjacency is unknowable.
 
 **Known artifacts of inference** (all bounded, none data-destroying):
 
@@ -976,12 +998,41 @@ resizes that bypass the commit path.
 
 `ReflowTests` pin the join/rerap semantics (widen joins, narrow
 re-wraps without clipping, short rows never join, scrollback re-joins,
-cursor follows content, pending-wrap landing, wide chars unsplit,
-no-op on unchanged width, blank padding on shrink). `IntroTests` /
-`CollapseTests` pin `rescale()` (state carried, scene rebuilt, ticks
-continue, tiny-screen refusal, no-op when unchanged) and the public
-`purge_history()`. `gui_smoke_test.py` runs it end-to-end offscreen:
-a 150-char line wrapped at 80 columns re-joins into a 100-column row
-after a widened resize, the resize still propagates to the session,
-and a running intro survives a drag (frozen mid-gesture, rescaled at
-commit, frames advancing afterwards).
+cursor follows content, pending-wrap and end-of-line cursor anchoring,
+wide chars unsplit, no-op on unchanged width, blank padding on shrink,
+interior blanks survive) and the full shrink→widen **round trip**
+(`test_round_trip_leaves_no_phantom_blanks`: the layout must come back
+byte-identical, history empty). `IntroTests` / `CollapseTests` pin
+`rescale()` (state carried, scene rebuilt, ticks continue, tiny-screen
+refusal, no-op when unchanged) and the public `purge_history()`.
+`gui_smoke_test.py` runs it end-to-end offscreen: a 150-char line
+wrapped at 80 columns re-joins into a 100-column row after a widened
+resize, the resize still propagates to the session, and a running
+intro survives a drag (frozen mid-gesture, rescaled at commit, frames
+advancing afterwards).
+
+### 9.6 Known limitation: the shell's stale redraw after a widen
+
+When the input line (the shell prompt) *wrapped* at the old width and
+re-wraps to *fewer* rows at the new one, bash's readline can eat one
+content row above the prompt. Mechanism, captured from the wire:
+readline's forced SIGWINCH redraw is `\r ESC[K` — and, while it still
+tracks the input line as occupying two display rows (its wrap state
+from when it last *painted* the line, not from a fresh size query),
+`\r ESC[A ESC[K` for the row above too — then it reprints the prompt.
+In a non-reflowing terminal (verified with a plain PTY resize) both
+cleared rows are the prompt's own wrapped rows, so it is harmless;
+after a reflow the prompt is one row and the "row above" is real
+content, which is erased and replaced by the reprinted prompt.
+
+No cursor anchoring avoids it (the clear always covers the cursor row
+plus one, per readline's tracked rows), and the obvious mitigation —
+signal the PTY first, let the redraw land on the old screen, reflow
+once the redraw arrives — trades one race for another (the redraw can
+span multiple reads; reflowing between chunks mis-wraps its tail, and
+a fixed-delay timer is a guess that fails whenever the shell is slow).
+zsh/fish redraw differently again, so nothing here is verifiable
+across shells. It is therefore **documented, not mitigated**: it costs
+one row of content, only when the prompt wraps at the old width, only
+on a widen, and the next full-screen redraw heals it. Revisit if users
+hit it with their prompt widths.

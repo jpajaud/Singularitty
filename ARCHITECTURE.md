@@ -60,7 +60,7 @@ input capture — those belong to the frontends.
 |---|---|---|
 | `DEFAULT_COLS`, `DEFAULT_ROWS`, `CHILD_TERM`, `SCROLLBACK` | constants | Fallback geometry, `TERM` for the child, history depth |
 | `winsize(rows, cols)` | function | Pack the `struct` bytes `TIOCSWINSZ` expects |
-| `reflow(screen, old_cols, new_cols, new_lines)` | function | Text re-wrapping on a width change (what pyte's resize doesn't do): joins soft-wrapped rows (wrap points *inferred* — a row ending in content was full), re-wraps at the new width (wcwidth-aware, wide chars never split), redistributes tail-first (buffer keeps the newest rows, overflow to `history.top`, trailing blank rows dropped), and carries the cursor with its content. GUI-only — the TUI never calls it |
+| `reflow(screen, old_cols, new_cols, new_lines)` | function | Text re-wrapping on a width change (what pyte's resize doesn't do): joins soft-wrapped rows (wrap points *inferred* — a row ending in content was full), re-wraps at the new width (wcwidth-aware, wide chars never split), strips each line's trailing padding and the sequence's trailing blanks (interior blanks are content), redistributes tail-first (buffer keeps the newest rows, overflow to `history.top`), and carries the cursor with its content (an end-of-line cursor anchors on its line's first new row — see DESIGN_NOTES §9.6 for the shell-redraw race that motivates it, and the one artifact it does not fix). GUI-only — the TUI never calls it |
 | `_tolerant_method(base_func)` | function | Build a wrapper that absorbs pyte 0.8.2's dispatch quirks (positional CSI params, `private=` kwarg) by trimming args/kwargs to what the handler declares |
 | `_build_tolerant_screen()` | function | Assemble the `TolerantScreen` class: every `pyte.Stream` event method made tolerant, plus the `erase_in_display` override that calls `screen.erase_hook` (GUI hook for the collapse) |
 | `TolerantScreen` | class (built at import) | `pyte.HistoryScreen` subclass; survives malformed sequences instead of crashing |
@@ -255,7 +255,6 @@ collapse timeline, or how the captured text maps onto the animation.
 |---|---|
 | `DESIGN_NOTES.md` | The "why": architecture rationale, every problem hit + root cause + fix (P1–P9+), verified pyte/PySide6/Konsole behavior reference, known limitations |
 | `requirements.txt` | `pyte`, `wcwidth`, `PySide6`, `numpy` |
-| `singularitty.desktop` | KDE launcher entry (⚠ `Exec` path still points at the pre-rename `../term/` checkout — update before installing) |
 | `.gitignore` | `.venv/`, `__pycache__/` |
 
 ## "I want to change X — where do I edit?"

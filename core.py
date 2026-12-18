@@ -128,7 +128,7 @@ def _row_is_wrapped(cells):
     return last.data not in (" ", "")
 
 
-def _reflow_row(cells, new_cols, target=None):
+def _reflow_row(cells, new_cols, target=None, line_at=None):
     """Re-wrap one logical line's cells into rows ``new_cols`` wide.
 
     Wide chars are never split: one that does not fit moves to the next
@@ -139,9 +139,11 @@ def _reflow_row(cells, new_cols, target=None):
 
     ``target`` is the index (counting visible chars only, stubs
     excluded) of the character the cursor sits on; when given, the
-    return carries ``(row, x)`` for it. Returns ``(rows, hit)`` where
-    ``rows`` is a list of cell lists and ``hit`` is the cursor landing
-    spot or None (target past the end of the line).
+    return carries ``(row, x)`` for it. ``line_at`` is the index of the
+    first char of the cursor's own (old) row; the return carries the
+    new row that char landed on (or None). Returns ``(rows, hit,
+    line_row)`` where ``rows`` is a list of cell lists and ``hit`` is
+    the cursor landing spot or None (target past the end of the line).
     """
     rows = []
     cur = []
@@ -149,6 +151,7 @@ def _reflow_row(cells, new_cols, target=None):
     cellno = 0       # raw cells placed in `cur`, stubs included
     cidx = 0         # visible chars placed so far
     hit = None
+    line_row = None
     for ch in cells:
         data = ch.data
         if data == "":            # wide-char stub: regenerated on place
@@ -162,6 +165,8 @@ def _reflow_row(cells, new_cols, target=None):
         if width + w > new_cols and cur:
             rows.append(cur)
             cur, width, cellno = [], 0, 0
+        if line_at is not None and line_row is None and cidx >= line_at:
+            line_row = len(rows)
         x_here = cellno
         cur.append(ch)
         width += w
@@ -174,7 +179,7 @@ def _reflow_row(cells, new_cols, target=None):
         cidx += 1
     if cur:
         rows.append(cur)
-    return rows, hit
+    return rows, hit, line_row
 
 
 def reflow(screen, old_cols, new_cols, new_lines):
@@ -230,37 +235,66 @@ def reflow(screen, old_cols, new_cols, new_lines):
         offsets.append((i, len(cells)))
         cells.extend(row)
         if not wraps:
-            segments.append((cells, start, offsets))
+            # Trailing spaces at the end of a logical line are old row
+            # padding, not content -- and re-wrapping them at a narrower
+            # width would materialize phantom blank rows that survive
+            # widening as interior gaps (desyncing the scrollback).
+            # Strip them; a line that was all spaces keeps one blank
+            # cell, so genuine interior blank lines are preserved.
+            end = len(cells)
+            while end and cells[end - 1].data in (" ", ""):
+                end -= 1
+            if end == 0 and cells:
+                end = 1
+            segments.append((cells[:end], start, offsets))
             cells, start, offsets = [], i + 1, []
 
     # -- where does the cursor sit, in logical-line coordinates? ---------
     gx, gy = screen.cursor.x, len(top) + screen.cursor.y
-    cursor_seg, target = None, None
+    cursor_seg, target, cursor_off = None, None, None
     for si, (seg_cells, seg_start, seg_offsets) in enumerate(segments):
         if seg_start <= gy <= seg_offsets[-1][0]:
             cursor_seg = si
-            target = next(off for r, off in seg_offsets if r == gy) + gx
+            cursor_off = next(off for r, off in seg_offsets if r == gy)
+            target = cursor_off + gx
             break
 
     # -- re-wrap at the new width ----------------------------------------
     new_rows = []
     hit = None
-    seg_span = None            # (first_row, row_count) of the cursor's segment
+    seg_span = None            # (first_row, row_count, cursor's first row)
     for si, (seg_cells, seg_start, seg_offsets) in enumerate(segments):
-        seg_rows, seg_hit = _reflow_row(
-            seg_cells, new_cols, target=target if si == cursor_seg else None)
+        seg_rows, seg_hit, seg_line = _reflow_row(
+            seg_cells, new_cols,
+            target=target if si == cursor_seg else None,
+            line_at=cursor_off if si == cursor_seg else None)
         base = len(new_rows)
         new_rows.extend(seg_rows)
         if si == cursor_seg:
-            seg_span = (base, len(seg_rows))
+            seg_span = (base, len(seg_rows),
+                        seg_line if seg_line is not None
+                        else len(seg_rows) - 1)
         if seg_hit is not None and hit is None:
             hit = (base + seg_hit[0], seg_hit[1])
     if hit is None and seg_span is not None:
-        # Cursor past the last visible char of its line (pending wrap at
-        # the old right margin): park it at the end of that line's new
-        # last row.
-        first, count = seg_span
-        hit = (first + max(count - 1, 0), min(gx, new_cols - 1))
+        # The cursor sat in the stripped trailing padding of its line
+        # (pending wrap at the old right margin, or just past the last
+        # character), so its target index runs off the end of the
+        # re-wrapped segment. This is the shell's input line, and its
+        # SIGWINCH redraw is "\r + erase-line + reprint the whole
+        # line": \r lands on column 0 of whatever physical row the
+        # cursor is on, so a cursor left on a lower row of a wrapped
+        # input line orphans the rows above it and duplicates the
+        # prompt on every redraw. Park the cursor on the first row of
+        # its own re-wrapped line instead -- that makes the redraw
+        # idempotent. A single-row line keeps the exact end-of-content
+        # column.
+        first, count, line_row = seg_span
+        if count - 1 > line_row:
+            hit = (first + line_row, 0)
+        else:
+            x = target - line_row * new_cols
+            hit = (first + line_row, max(0, min(x, new_cols - 1)))
 
     # Trailing visually-blank rows (the empty screen below the cursor,
     # and the space rows a re-wrap leaves behind line padding) are not

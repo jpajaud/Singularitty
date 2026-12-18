@@ -583,6 +583,25 @@ class ReflowTests(unittest.TestCase):
         reflow(screen, 10, 20, 2)
         self.assertEqual((screen.cursor.x, screen.cursor.y), (10, 0))
 
+    def test_cursor_at_line_end_parks_on_first_row_when_wrapped(self):
+        # Cursor past the last character (in the trailing padding that
+        # reflow strips) on a line that re-wraps to several rows: park
+        # on the line's first row. The shell's SIGWINCH redraw is
+        # "\r + erase-line + reprint", so a cursor left on a lower row
+        # would orphan the rows above it and duplicate the prompt.
+        screen = self._fed([b"ABCDE"], 10, 2)
+        self.assertEqual(screen.cursor.x, 5)
+        reflow(screen, 10, 4, 2)
+        self.assertEqual((screen.cursor.x, screen.cursor.y), (0, 0))
+
+    def test_cursor_at_line_end_keeps_offset_when_unwrapped(self):
+        # Single-row line: the cursor keeps its exact end-of-content
+        # column (pending wrap at the old margin -> just past the last
+        # character at the new width).
+        screen = self._fed([b"ABCDE"], 10, 2)
+        reflow(screen, 10, 20, 2)
+        self.assertEqual((screen.cursor.x, screen.cursor.y), (5, 0))
+
     def test_wide_char_is_never_split(self):
         # 你 occupies two cells; on a 3-col screen the second one has no
         # room for its stub. Re-wrapping must keep both glyphs whole.
@@ -595,6 +614,31 @@ class ReflowTests(unittest.TestCase):
         reflow(screen, 10, 10, 5)
         self.assertEqual((screen.lines, screen.columns), (2, 10))
         self.assertEqual(self._text(screen, 0), "AB")
+
+    def test_round_trip_leaves_no_phantom_blanks(self):
+        # Shrink splits lines, widen re-joins them: the blank rows that
+        # the narrower re-wrap created out of old row padding must not
+        # survive as interior gaps (they desync the scrollback and leave
+        # dead space between real content).
+        cmd = "x" * 92
+        long = "L" * 160
+        screen = self._fed(
+            [cmd.encode() + b"\r\n", long.encode() + b"\r\n", b"prompt$"],
+            80, 6)
+        reflow(screen, 80, 40, 6)
+        reflow(screen, 40, 80, 6)
+        self.assertEqual(len(screen.history.top), 0)
+        self.assertEqual(
+            [self._text(screen, y) for y in range(6)],
+            [cmd[:80], cmd[80:], "L" * 80, "L" * 80, "prompt$", ""])
+
+    def test_interior_blank_rows_survive(self):
+        # A blank line typed between two outputs is content: stripping
+        # padding must not eat it.
+        screen = self._fed([b"a\r\n\r\nb\r\n"], 10, 4)
+        reflow(screen, 10, 20, 4)
+        self.assertEqual([self._text(screen, y) for y in range(4)],
+                         ["a", "", "b", ""])
 
     def test_shrink_pads_bottom_with_blanks(self):
         # Widening joins rows and frees space at the bottom: the buffer
